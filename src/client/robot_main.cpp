@@ -141,36 +141,91 @@ int main(int argc, char *argv[]) {
     }
 
     // action loop : ACTION_REQUEST -> STATE_UPDATE
+    bool race_ended = false;
     for (const auto &action : robot->actions) {
-        string req_id = make_req_id(robot_id, seq++);
-        cJSON *payload = cJSON_CreateObject();
-        if (action == "MOVE") {
-            cJSON_AddStringToObject(payload, "action", "MOVE");
-        } else if (action.rfind("OPEN:", 0) == 0) {
-            cJSON_AddStringToObject(payload, "action", "OPEN");
-            cJSON_AddStringToObject(payload, "resource", action.substr(5).c_str());
+        if (race_ended) {
+            break;
         }
-        CJsonPtr req =
-            build_request(MSG_ACTION_REQUEST, scenario.race_id, robot_id, req_id, payload);
-        if (!send_json_line(fd, req.get(), err) ||
-            !expect_message(fd, buf, MSG_STATE_UPDATE, req_id, err))
-            return fail(err);
+        while (true) {
+            string req_id = make_req_id(robot_id, seq++);
+            cJSON *payload = cJSON_CreateObject();
+            if (action == "MOVE") {
+                cJSON_AddStringToObject(payload, "action", "MOVE");
+            } else if (action.rfind("OPEN:", 0) == 0) {
+                cJSON_AddStringToObject(payload, "action", "OPEN");
+                cJSON_AddStringToObject(payload, "resource", action.substr(5).c_str());
+            }
+            CJsonPtr req =
+                build_request(MSG_ACTION_REQUEST, scenario.race_id, robot_id, req_id, payload);
+            if (!send_json_line(fd, req.get(), err)) {
+                return fail(err);
+            }
+
+            CJsonPtr reply(nullptr, &cJSON_Delete);
+            if (!recv_json_line(fd, buf, reply, err)) {
+                return fail(err);
+            }
+            string type = json_get_string(reply.get(), "type");
+            if (type == MSG_ERROR) {
+                const cJSON *ep = cJSON_GetObjectItemCaseSensitive(reply.get(), "payload");
+                string code = ep ? json_get_string(ep, "code") : "";
+                string message = ep ? json_get_string(ep, "message") : "";
+                return fail("server ERROR (" + code + "): " + message);
+            }
+            if (type == MSG_RACE_FINISHED || type == MSG_SESSION_FINISHED) {
+                race_ended = true;
+                break;
+            }
+            if (type != MSG_STATE_UPDATE) {
+                return fail("expected STATE_UPDATE, got " + type);
+            }
+            string reply_to = json_get_string(reply.get(), "reply_to");
+            if (reply_to != req_id) {
+                return fail("mismatched reply_to: expected " + req_id + ", got " + reply_to);
+            }
+            const cJSON *rp = cJSON_GetObjectItemCaseSensitive(reply.get(), "payload");
+            string status = rp ? json_get_string(rp, "status") : "";
+            if (status == STATUS_BLOCKED && action == "MOVE") {
+                continue; // Retry same MOVE in next tick with a new request_id
+            }
+            if (status == STATUS_CANCELLED) {
+                race_ended = true;
+            }
+            break;
+        }
     }
 
-    // CLIENT_DONE -> DONE_ACCEPTED
-    {
+    if (!race_ended) {
+        // CLIENT_DONE -> DONE_ACCEPTED (or RACE_FINISHED)
         string req_id = make_req_id(robot_id, seq++);
         CJsonPtr req = build_request(
             MSG_CLIENT_DONE, scenario.race_id, robot_id, req_id, cJSON_CreateObject()
         );
-        if (!send_json_line(fd, req.get(), err) ||
-            !expect_message(fd, buf, MSG_DONE_ACCEPTED, req_id, err))
+        if (!send_json_line(fd, req.get(), err)) {
             return fail(err);
-    }
+        }
 
-    // wait for SESSION_FINISHED broadcast
-    if (!expect_message(fd, buf, MSG_SESSION_FINISHED, "", err))
-        return fail(err);
+        while (true) {
+            CJsonPtr reply(nullptr, &cJSON_Delete);
+            if (!recv_json_line(fd, buf, reply, err)) {
+                return fail(err);
+            }
+            string type = json_get_string(reply.get(), "type");
+            if (type == MSG_ERROR) {
+                const cJSON *ep = cJSON_GetObjectItemCaseSensitive(reply.get(), "payload");
+                string code = ep ? json_get_string(ep, "code") : "";
+                string message = ep ? json_get_string(ep, "message") : "";
+                return fail("server ERROR (" + code + "): " + message);
+            }
+            if (type == MSG_DONE_ACCEPTED) {
+                continue;
+            }
+            if (type == MSG_RACE_FINISHED || type == MSG_SESSION_FINISHED) {
+                break;
+            }
+            return fail("expected DONE_ACCEPTED or RACE_FINISHED, got " + type);
+        }
+    }
 
     ::close(fd);
     return 0;

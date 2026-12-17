@@ -133,14 +133,20 @@ int main(int argc, char *argv[]) {
     std::signal(SIGTERM, handle_signal);
 
     if (argc < 2) {
-        std::cerr << "Usage: " << argv[0] << " <scenario.race> [port]\n";
+        std::cerr << "Usage: " << argv[0] << " <scenario.race> [--safe|--unsafe] [port]\n";
         return 1;
     }
 
     std::string scenario_path = argv[1];
     std::uint16_t port = DEFAULT_PORT;
-    if (argc >= 3) {
-        port = static_cast<std::uint16_t>(std::stoi(argv[2]));
+    std::string mode_flag = "--safe";
+    for (int i = 2; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "--safe" || arg == "--unsafe") {
+            mode_flag = arg;
+        } else {
+            port = static_cast<std::uint16_t>(std::stoi(arg));
+        }
     }
     std::string port_str = std::to_string(port);
 
@@ -153,8 +159,8 @@ int main(int argc, char *argv[]) {
 
     std::vector<pid_t> active_pids;
 
-    // 1. Spawn Race Server (note: sync CLI args with Teammate A if server takes a port arg)
-    std::vector<std::string> server_args = {"./server"};
+    // 1. Spawn Race Server
+    std::vector<std::string> server_args = {"./server", mode_flag};
     if (port != DEFAULT_PORT) {
         server_args.push_back(port_str);
     }
@@ -216,9 +222,10 @@ int main(int argc, char *argv[]) {
         std::cout << "[launcher] started robot " << robot.id << " (PID=" << rpid << ")\n";
     }
 
-    // 5. Reap all child processes with a watchdog timeout (30s)
+    // 5. Reap all child processes with a watchdog timeout
     bool all_ok = true;
-    auto watchdog = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    int watchdog_secs = std::max(30, (scenario.max_ticks * scenario.tick_ms) / 1000 + 15);
+    auto watchdog = std::chrono::steady_clock::now() + std::chrono::seconds(watchdog_secs);
 
     while (!active_pids.empty()) {
         if (g_interrupted || std::chrono::steady_clock::now() >= watchdog) {

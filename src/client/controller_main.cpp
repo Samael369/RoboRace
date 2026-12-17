@@ -130,10 +130,36 @@ int main(int argc, char *argv[]) {
     // tell launcher that scenario was accepted so it can spawn robots
     notify_launcher(notify_fd, "ACCEPTED\n");
 
-    // wait for START, then SESSION_FINISHED
-    if (!expect_message(fd, buf, MSG_START, "", err) ||
-        !expect_message(fd, buf, MSG_SESSION_FINISHED, "", err)) {
+    // wait for START, then RACE_FINISHED (optional in phase 1) and SESSION_FINISHED
+    if (!expect_message(fd, buf, MSG_START, "", err)) {
         cerr << "[controller] " << err << '\n';
+        ::close(fd);
+        return 1;
+    }
+
+    while (true) {
+        CJsonPtr msg(nullptr, &cJSON_Delete);
+        if (!recv_json_line(fd, buf, msg, err)) {
+            cerr << "[controller] " << err << '\n';
+            ::close(fd);
+            return 1;
+        }
+        string type = json_get_string(msg.get(), "type");
+        if (type == MSG_ERROR) {
+            const cJSON *payload = cJSON_GetObjectItemCaseSensitive(msg.get(), "payload");
+            string code = payload ? json_get_string(payload, "code") : "";
+            string message = payload ? json_get_string(payload, "message") : "";
+            cerr << "[controller] server ERROR (" << code << "): " << message << '\n';
+            ::close(fd);
+            return 1;
+        }
+        if (type == MSG_RACE_FINISHED) {
+            continue;
+        }
+        if (type == MSG_SESSION_FINISHED) {
+            break;
+        }
+        cerr << "[controller] expected RACE_FINISHED or SESSION_FINISHED, got " << type << '\n';
         ::close(fd);
         return 1;
     }
