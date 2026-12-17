@@ -23,6 +23,7 @@ inline constexpr std::string_view MSG_ACTION_REQUEST = "ACTION_REQUEST";
 inline constexpr std::string_view MSG_STATE_UPDATE = "STATE_UPDATE";
 inline constexpr std::string_view MSG_CLIENT_DONE = "CLIENT_DONE";
 inline constexpr std::string_view MSG_DONE_ACCEPTED = "DONE_ACCEPTED";
+inline constexpr std::string_view MSG_RACE_FINISHED = "RACE_FINISHED";
 inline constexpr std::string_view MSG_SESSION_FINISHED = "SESSION_FINISHED";
 inline constexpr std::string_view MSG_ERROR = "ERROR";
 
@@ -40,5 +41,16 @@ inline constexpr std::string_view ACTOR_LAUNCHER = "LAUNCHER";
 
 // Phase 1 State Update status
 inline constexpr std::string_view STATUS_RECORDED = "RECORDED";
+
+// Phase 2 State Update statuses
+inline constexpr std::string_view STATUS_SUCCESS = "SUCCESS";
+inline constexpr std::string_view STATUS_FAILED = "FAILED";
+inline constexpr std::string_view STATUS_BLOCKED = "BLOCKED";
+inline constexpr std::string_view STATUS_CANCELLED = "CANCELLED";
+
+// Phase 2 Race finish reasons
+inline constexpr std::string_view REASON_WINNER = "WINNER";
+inline constexpr std::string_view REASON_MAX_TICKS = "MAX_TICKS";
+inline constexpr std::string_view REASON_NO_ACTIVE_ROBOTS = "NO_ACTIVE_ROBOTS";
 
 } // namespace roborace::protocol
