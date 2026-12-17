@@ -19,7 +19,8 @@ void handle_signal(int /*sig*/) {
 }
 
 void print_usage(const char *prog) {
-    std::cerr << "Usage: " << prog << " [--host <ip>] [--port <port>] [--log <path>] [port]\n";
+    std::cerr << "Usage: " << prog
+              << " [--host <ip>] [--port <port>] [--log <path>] [--safe|--unsafe] [port]\n";
 }
 
 bool parse_port(const std::string &str, std::uint16_t &out_port) {
@@ -41,6 +42,7 @@ int main(int argc, char *argv[]) {
     std::string host(roborace::protocol::DEFAULT_HOST);
     std::uint16_t port = roborace::protocol::DEFAULT_PORT;
     std::string log_path = "events.log";
+    bool unsafe_mode = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -53,6 +55,10 @@ int main(int argc, char *argv[]) {
             }
         } else if ((arg == "--log" || arg == "-l") && i + 1 < argc) {
             log_path = argv[++i];
+        } else if (arg == "--safe") {
+            unsafe_mode = false;
+        } else if (arg == "--unsafe") {
+            unsafe_mode = true;
         } else if (arg == "--help") {
             print_usage(argv[0]);
             return 0;
@@ -83,10 +89,11 @@ int main(int argc, char *argv[]) {
     std::signal(SIGINT, handle_signal);
     std::signal(SIGTERM, handle_signal);
 
-    ServerLogic logic(net, logger);
+    ServerLogic logic(net, logger, unsafe_mode);
     net.run(
         [&logic](int client_fd, const std::string &line) { logic.on_line(client_fd, line); },
-        [&logic](int client_fd) { logic.on_disconnect(client_fd); }
+        [&logic](int client_fd) { logic.on_disconnect(client_fd); },
+        [&logic](int client_fd) { logic.on_handler_exit(client_fd); }
     );
 
     g_server_net = nullptr;
