@@ -12,23 +12,18 @@
 #include <sys/types.h>
 #include <unistd.h>
 
-#include <vector>
-
 ServerNet::~ServerNet() {
     shutdown();
 }
 
 bool ServerNet::start(const std::string &host, std::uint16_t port) {
-    // 1. Ignore SIGPIPE to avoid process crashes on client disconnects
     std::signal(SIGPIPE, SIG_IGN);
 
-    // 2. Create TCP socket
     listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd_ < 0) {
         return false;
     }
 
-    // 3. Set SO_REUSEADDR
     int opt = 1;
     if (::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0) {
         ::close(listen_fd_);
@@ -36,7 +31,6 @@ bool ServerNet::start(const std::string &host, std::uint16_t port) {
         return false;
     }
 
-    // 4. Set O_NONBLOCK on listen_fd_
     int flags = ::fcntl(listen_fd_, F_GETFL, 0);
     if (flags < 0 || ::fcntl(listen_fd_, F_SETFL, flags | O_NONBLOCK) < 0) {
         ::close(listen_fd_);
@@ -44,7 +38,6 @@ bool ServerNet::start(const std::string &host, std::uint16_t port) {
         return false;
     }
 
-    // 5. Bind host:port
     sockaddr_in addr{};
     std::memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
@@ -62,7 +55,6 @@ bool ServerNet::start(const std::string &host, std::uint16_t port) {
         return false;
     }
 
-    // 6. Listen
     if (::listen(listen_fd_, SOMAXCONN) < 0) {
         ::close(listen_fd_);
         listen_fd_ = -1;
@@ -77,144 +69,197 @@ void ServerNet::stop() {
     running_ = false;
 }
 
-void ServerNet::accept_new_clients() {
-    while (true) {
-        sockaddr_in client_addr{};
-        socklen_t addr_len = sizeof(client_addr);
-
-        int client_fd = ::accept(listen_fd_, reinterpret_cast<sockaddr *>(&client_addr), &addr_len);
-        if (client_fd < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                // Done reading incoming connection queue
-                break;
-            }
-            if (errno == EINTR) {
-                continue; // Interrupted by signal, retry
-            }
-            // Fatal accept error
-            break;
-        }
-
-        // Set client socket to non-blocking
-        int flags = ::fcntl(client_fd, F_GETFL, 0);
-        if (flags >= 0) {
-            ::fcntl(client_fd, F_SETFL, flags | O_NONBLOCK);
-        }
-
-        clients_.emplace(client_fd, ClientConnection{client_fd, NetBuffer{}});
-    }
-}
-
-bool ServerNet::handle_client_read(int client_fd, const LineCallback &on_line) {
-    auto it = clients_.find(client_fd);
-    if (it == clients_.end()) {
-        return false;
-    }
-
-    ClientConnection &conn = it->second;
+void ServerNet::client_thread_loop(
+    std::shared_ptr<ClientConnection> conn,
+    LineCallback on_line,
+    DisconnectCallback on_disconnect,
+    ThreadExitCallback on_thread_exit
+) {
+    int fd = conn->fd;
     char buffer[4096];
+    bool disconnected = false;
 
-    while (true) {
-        ssize_t bytes_read = ::recv(client_fd, buffer, sizeof(buffer), 0);
-
-        if (bytes_read == 0) {
-            // EOF / Graceful disconnect
-            return false;
-        }
-
-        if (bytes_read < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                // No more bytes to read right now
+    while (running_) {
+        {
+            std::lock_guard<std::mutex> lock(conn->send_mux);
+            if (conn->closed) {
                 break;
             }
+        }
+
+        pollfd pfd{fd, POLLIN, 0};
+        int rc = ::poll(&pfd, 1, 50);
+        if (rc < 0) {
             if (errno == EINTR) {
-                continue; // Interrupted, retry reading
+                continue;
             }
-            // Fatal socket error
-            return false;
-        }
-
-        // Feed bytes into buffer
-        conn.rx_buf.append(buffer, static_cast<std::size_t>(bytes_read));
-    }
-
-    // Extract complete lines
-    std::string line;
-    while (true) {
-        LineStatus status = conn.rx_buf.pop_line(line);
-        if (status == LineStatus::OK) {
-            on_line(client_fd, line);
-            if (clients_.find(client_fd) == clients_.end()) {
-                return true; // Closed by callback; already removed from clients_
-            }
-        } else if (status == LineStatus::NEED_MORE) {
+            disconnected = true;
             break;
-        } else if (status == LineStatus::TOO_LONG) {
-            return false; // Disconnect misbehaving client
+        }
+        if (rc == 0) {
+            continue;
+        }
+
+        if (pfd.revents & (POLLIN | POLLERR | POLLHUP)) {
+            bool read_ok = true;
+            while (true) {
+                ssize_t bytes_read = ::recv(fd, buffer, sizeof(buffer), 0);
+                if (bytes_read == 0) {
+                    read_ok = false;
+                    break;
+                }
+                if (bytes_read < 0) {
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                        break;
+                    }
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    read_ok = false;
+                    break;
+                }
+                conn->rx_buf.append(buffer, static_cast<std::size_t>(bytes_read));
+            }
+
+            std::string line;
+            while (true) {
+                LineStatus status = conn->rx_buf.pop_line(line);
+                if (status == LineStatus::OK) {
+                    on_line(fd, line);
+                    std::lock_guard<std::mutex> lock(conn->send_mux);
+                    if (conn->closed) {
+                        read_ok = false;
+                        break;
+                    }
+                } else if (status == LineStatus::NEED_MORE) {
+                    break;
+                } else if (status == LineStatus::TOO_LONG) {
+                    read_ok = false;
+                    break;
+                }
+            }
+
+            if (!read_ok) {
+                disconnected = true;
+                break;
+            }
         }
     }
 
-    return true;
+    if (disconnected) {
+        on_disconnect(fd);
+    }
+    close_client(fd);
+    if (on_thread_exit) {
+        on_thread_exit(fd);
+    }
 }
 
-void ServerNet::run(const LineCallback &on_line, const DisconnectCallback &on_disconnect) {
+void ServerNet::run(
+    const LineCallback &on_line,
+    const DisconnectCallback &on_disconnect,
+    const ThreadExitCallback &on_thread_exit
+) {
     while (running_) {
-        std::vector<pollfd> poll_fds;
-        poll_fds.reserve(1 + clients_.size());
-
-        // Add listening socket
-        if (listen_fd_ >= 0) {
-            poll_fds.push_back({listen_fd_, POLLIN, 0});
+        if (listen_fd_ < 0) {
+            break;
         }
 
-        // Add all active client sockets
-        for (const auto &pair : clients_) {
-            poll_fds.push_back({pair.first, POLLIN, 0});
-        }
-
-        int ret = ::poll(poll_fds.data(), poll_fds.size(), 100);
+        pollfd pfd{listen_fd_, POLLIN, 0};
+        int ret = ::poll(&pfd, 1, 50);
         if (ret < 0) {
             if (errno == EINTR) {
                 continue;
             }
             break;
         }
-
         if (ret == 0) {
-            continue; // Timeout
+            continue;
         }
 
-        // 1. Check listen_fd_
-        std::size_t start_idx = 0;
-        if (listen_fd_ >= 0 && !poll_fds.empty() && poll_fds[0].fd == listen_fd_) {
-            if (poll_fds[0].revents & POLLIN) {
-                accept_new_clients();
-            }
-            start_idx = 1;
-        }
+        if (pfd.revents & POLLIN) {
+            while (running_) {
+                sockaddr_in client_addr{};
+                socklen_t addr_len = sizeof(client_addr);
+                int client_fd =
+                    ::accept(listen_fd_, reinterpret_cast<sockaddr *>(&client_addr), &addr_len);
+                if (client_fd < 0) {
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                        break;
+                    }
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    break;
+                }
 
-        // 2. Check client sockets (collect dead fds first to avoid modifying clients_
-        // mid-iteration)
-        std::vector<int> dead_clients;
+                int flags = ::fcntl(client_fd, F_GETFL, 0);
+                if (flags >= 0) {
+                    ::fcntl(client_fd, F_SETFL, flags | O_NONBLOCK);
+                }
 
-        for (std::size_t i = start_idx; i < poll_fds.size(); ++i) {
-            const auto &pfd = poll_fds[i];
-            if (pfd.revents & (POLLIN | POLLERR | POLLHUP)) {
-                if (!handle_client_read(pfd.fd, on_line)) {
-                    dead_clients.push_back(pfd.fd);
+                auto conn = std::make_shared<ClientConnection>();
+                conn->fd = client_fd;
+                {
+                    std::lock_guard<std::mutex> lock(clients_mux_);
+                    clients_[client_fd] = conn;
+                    client_threads_[client_fd] = std::thread(
+                        &ServerNet::client_thread_loop, this, conn, on_line, on_disconnect,
+                        on_thread_exit
+                    );
                 }
             }
         }
+    }
 
-        // Clean up disconnected clients
-        for (int fd : dead_clients) {
-            on_disconnect(fd);
-            close_client(fd);
+    std::vector<std::thread> remaining;
+    {
+        std::lock_guard<std::mutex> lock(clients_mux_);
+        for (auto &pair : client_threads_) {
+            if (pair.second.joinable()) {
+                remaining.push_back(std::move(pair.second));
+            }
+        }
+        client_threads_.clear();
+    }
+    for (auto &t : remaining) {
+        if (t.get_id() != std::this_thread::get_id()) {
+            t.join();
         }
     }
 }
 
+void ServerNet::join_client_thread(int client_fd) {
+    std::thread t;
+    {
+        std::lock_guard<std::mutex> lock(clients_mux_);
+        auto it = client_threads_.find(client_fd);
+        if (it != client_threads_.end()) {
+            t = std::move(it->second);
+            client_threads_.erase(it);
+        }
+    }
+    if (t.joinable() && t.get_id() != std::this_thread::get_id()) {
+        t.join();
+    }
+}
+
 bool ServerNet::send_line(int client_fd, const std::string &line) {
+    std::shared_ptr<ClientConnection> conn;
+    {
+        std::lock_guard<std::mutex> lock(clients_mux_);
+        auto it = clients_.find(client_fd);
+        if (it == clients_.end()) {
+            return false;
+        }
+        conn = it->second;
+    }
+
+    std::lock_guard<std::mutex> lock(conn->send_mux);
+    if (conn->closed || conn->fd < 0) {
+        return false;
+    }
+
     std::string payload = line;
     if (payload.empty() || payload.back() != '\n') {
         payload.push_back('\n');
@@ -225,14 +270,17 @@ bool ServerNet::send_line(int client_fd, const std::string &line) {
     std::size_t total_len = payload.size();
 
     while (total_sent < total_len) {
-        ssize_t sent = ::send(client_fd, data + total_sent, total_len - total_sent, 0);
+        ssize_t sent = ::send(conn->fd, data + total_sent, total_len - total_sent, 0);
         if (sent < 0) {
             if (errno == EINTR) {
-                continue; // Interrupted by signal, retry
+                continue;
             }
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                // If send buffers are full, yield or wait; fail if non-blocking write can't proceed
-                return false;
+                pollfd pfd{conn->fd, POLLOUT, 0};
+                if (::poll(&pfd, 1, 100) <= 0) {
+                    return false;
+                }
+                continue;
             }
             return false;
         }
@@ -243,29 +291,66 @@ bool ServerNet::send_line(int client_fd, const std::string &line) {
 }
 
 void ServerNet::close_client(int client_fd) {
-    auto it = clients_.find(client_fd);
-    if (it != clients_.end()) {
-        if (it->first >= 0) {
-            ::close(it->first);
+    std::shared_ptr<ClientConnection> conn;
+    {
+        std::lock_guard<std::mutex> lock(clients_mux_);
+        auto it = clients_.find(client_fd);
+        if (it == clients_.end()) {
+            return;
         }
+        conn = it->second;
         clients_.erase(it);
+    }
+
+    std::lock_guard<std::mutex> lock(conn->send_mux);
+    if (!conn->closed && conn->fd >= 0) {
+        conn->closed = true;
+        ::shutdown(conn->fd, SHUT_RDWR);
+        ::close(conn->fd);
+        conn->fd = -1;
     }
 }
 
 void ServerNet::shutdown() {
     stop();
 
-    // Close and remove all clients
-    for (auto &pair : clients_) {
-        if (pair.first >= 0) {
-            ::close(pair.first);
+    std::vector<std::shared_ptr<ClientConnection>> to_close;
+    {
+        std::lock_guard<std::mutex> lock(clients_mux_);
+        for (auto &pair : clients_) {
+            to_close.push_back(pair.second);
+        }
+        clients_.clear();
+    }
+
+    for (auto &conn : to_close) {
+        std::lock_guard<std::mutex> lock(conn->send_mux);
+        if (!conn->closed && conn->fd >= 0) {
+            conn->closed = true;
+            ::shutdown(conn->fd, SHUT_RDWR);
+            ::close(conn->fd);
+            conn->fd = -1;
         }
     }
-    clients_.clear();
 
-    // Close listening socket
     if (listen_fd_ >= 0) {
         ::close(listen_fd_);
         listen_fd_ = -1;
+    }
+
+    std::vector<std::thread> remaining;
+    {
+        std::lock_guard<std::mutex> lock(clients_mux_);
+        for (auto &pair : client_threads_) {
+            if (pair.second.joinable()) {
+                remaining.push_back(std::move(pair.second));
+            }
+        }
+        client_threads_.clear();
+    }
+    for (auto &t : remaining) {
+        if (t.get_id() != std::this_thread::get_id()) {
+            t.join();
+        }
     }
 }
